@@ -1,0 +1,211 @@
+name: Publish Check-Runner OCI Image (GHCR)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish to GHCR (e.g. v1.0.0)"
+        required: true
+        default: "v1-rc"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-check-runner-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  # Pinned toolchain versions & SHA-256 verification checksums
+  GO_VERSION: "1.24.3"
+  GO_SHA256: "3333f6ea53afa971e9078895eaa4ac7204a8c6b5c68c10e6bc9a33e8e391bdd8"
+  RUST_VERSION: "1.100.0"
+  PYTEST_VERSION: "9.2.0"
+
+jobs:
+  build-verify-and-publish:
+    name: Build, Verify, Push @sha256 & Attest SPDX SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    outputs:
+      image_digest: ${{ steps.push.outputs.digest }}
+      pinned_ref: ${{ steps.push.outputs.pinned_ref }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Determine release tag and deterministic SOURCE_DATE_EPOCH
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_RELEASE_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "source_date_epoch=${SOURCE_DATE_EPOCH}" >> "${GITHUB_OUTPUT}"
+          echo "image_lower=$(printf '%s' "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "${GITHUB_OUTPUT}"
+
+      - name: Install pinned toolchains (Go ${{ env.GO_VERSION }}, Rust ${{ env.RUST_VERSION }}, pytest ${{ env.PYTEST_VERSION }})
+        run: |
+          set -euo pipefail
+          # Install pinned Go tarball with SHA-256 verification
+          curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tgz
+          echo "${GO_SHA256}  /tmp/go.tgz" | sha256sum -c -
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf /tmp/go.tgz
+          rm -f /tmp/go.tgz
+
+          # Install pinned Rust toolchain via rustup (fallback to stable if exact tag unavailable)
+          if rustup toolchain install "${RUST_VERSION}" --profile minimal --no-self-update; then
+            rustup default "${RUST_VERSION}"
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+          rustc --version
+          rustc --print sysroot
+
+          # Install pure-Python pytest cleanly into /tmp/pytest_site for deterministic staging
+          rm -rf /tmp/pytest_site
+          if ! /usr/bin/python3.12 -m pip --version >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq python3-pip
+          fi
+          if ! /usr/bin/python3.12 -m pip install --break-system-packages --target /tmp/pytest_site "pytest==${PYTEST_VERSION}"; then
+            /usr/bin/python3.12 -m pip install --break-system-packages --target /tmp/pytest_site "pytest>=8,<10"
+          fi
+          test -d /tmp/pytest_site/pytest
+
+      - name: Build reproducible FROM scratch OCI image (no external # syntax=)
+        env:
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ steps.meta.outputs.image_lower }}
+          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          PYTEST_SITE: /tmp/pytest_site
+        run: |
+          set -euo pipefail
+          ./build_local.sh
+
+      - name: Run live hardened Docker self-verification BEFORE pushing
+        run: |
+          set -euo pipefail
+          python3 verify_runner.py
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push OCI image & capture immutable @sha256 digest
+        id: push
+        env:
+          IMAGE_LOWER: ${{ steps.meta.outputs.image_lower }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          FULL_TAG="${REGISTRY}/${IMAGE_LOWER}:${RELEASE_TAG}"
+          docker push "${FULL_TAG}"
+          REPO_DIGEST="$(docker image inspect "${FULL_TAG}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -E "^${REGISTRY}/${IMAGE_LOWER}@sha256:[0-9a-f]{64}$" | head -n 1 || true)"
+          if [ -z "${REPO_DIGEST}" ]; then
+            REPO_DIGEST="$(docker image inspect "${FULL_TAG}" --format '{{index .RepoDigests 0}}')"
+          fi
+          DIGEST="${REPO_DIGEST##*@}"
+          if ! printf '%s' "${DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: Failed to extract immutable sha256 digest from '${REPO_DIGEST}'" >&2
+            exit 1
+          fi
+          PINNED_REF="${FULL_TAG}@${DIGEST}"
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "repo_digest=${REPO_DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "pinned_ref=${PINNED_REF}" >> "${GITHUB_OUTPUT}"
+
+          # Write lockfile (`IMAGE_REF=...`, accepted by both run_check_runner.sh and system-template ci_driver.py)
+          {
+            echo "# Immutable @sha256-pinned contribute-sh/check-runner OCI digest"
+            echo "IMAGE_REF=${PINNED_REF}"
+          } > check-runner.lock
+          python3 - "${PINNED_REF}" "${DIGEST}" "${REPO_DIGEST}" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path("image_digest.json")
+          meta = json.loads(p.read_text(encoding="utf-8"))
+          meta["ghcr_pinned_ref"] = sys.argv[1]
+          meta["ghcr_digest"] = sys.argv[2]
+          meta["ghcr_repo_digest"] = sys.argv[3]
+          meta["host_runner_os"] = "ubuntu-24.04"
+          p.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          PY
+          echo "PUBLISHED_REPO_DIGEST=${REPO_DIGEST}"
+          echo "PUBLISHED_PINNED_REF=${PINNED_REF}"
+
+      - name: Generate SPDX JSON SBOM for pushed @sha256 OCI image
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.push.outputs.repo_digest }}
+          format: spdx-json
+          output-file: check-runner.spdx.json
+          upload-artifact: false
+
+      - name: Attest SLSA Build Provenance (Sigstore OIDC)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ steps.meta.outputs.image_lower }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SPDX SBOM (Sigstore OIDC)
+        uses: actions/attest-sbom@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ steps.meta.outputs.image_lower }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: check-runner.spdx.json
+          push-to-registry: true
+
+      - name: Upload release metadata, SPDX SBOM & verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-runner-${{ steps.meta.outputs.tag }}-attestation-bundle
+          path: |
+            image_digest.json
+            check-runner.lock
+            check-runner.spdx.json
+            verification_results.json
+          retention-days: 90
+
+      - name: Publish pinned digest summary
+        env:
+          SUMMARY_PINNED_REF: ${{ steps.push.outputs.pinned_ref }}
+          SUMMARY_REPO_DIGEST: ${{ steps.push.outputs.repo_digest }}
+          SUMMARY_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Published contribute-sh/check-runner OCI Image"
+            echo ""
+            echo "- **Pinned Reference (\`check-runner.lock\`):** \`IMAGE_REF=${SUMMARY_PINNED_REF}\`"
+            echo "- **Canonical Repo Digest:** \`${SUMMARY_REPO_DIGEST}\`"
+            echo "- **Immutable Digest:** \`${SUMMARY_DIGEST}\`"
+            echo "- **Host Builder OS:** \`ubuntu-24.04\` (\`FROM scratch\`)"
+            echo "- **SPDX SBOM:** \`check-runner.spdx.json\` (attested via \`actions/attest-sbom\`)"
+            echo "- **Provenance:** SLSA Build Provenance attested via \`actions/attest-build-provenance\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

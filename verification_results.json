@@ -1,0 +1,316 @@
+{
+  "timestamp_utc": "2026-12-29T23:08:05Z",
+  "image_meta": {
+    "repository": "contribute-sh/check-runner",
+    "tag": "simplified",
+    "reference": "contribute-sh/check-runner:simplified",
+    "image_id": "sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+    "pinned_ref": "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+    "canonical_pinned_ref": "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+    "repo_digests": [
+      "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79"
+    ],
+    "size_bytes": 1772412239,
+    "created_at": "2026-12-29T15:27:24Z",
+    "source_date_epoch": 1798558044,
+    "default_user": "10001:10001",
+    "offline_from_scratch": true,
+    "toolchains": {
+      "python": "Python 3.12.3",
+      "go": "go version go1.24.3 linux/amd64",
+      "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+      "shell": "dash (/bin/sh)"
+    }
+  },
+  "pinned_digest": "sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+  "pinned_ref": "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+  "dangling_containers_before": [],
+  "dangling_containers_after": [],
+  "summary": {
+    "total_checks": 28,
+    "passed_checks": 28,
+    "positive_controls_passed": "3/3",
+    "adversarial_regressions_blocked": "16/16",
+    "g8_failure_first_passed": "4/4",
+    "sealed_cases_passed": "4/4",
+    "dangling_containers": 0
+  },
+  "digest_and_hygiene": {
+    "passed": true,
+    "dockerfile_from_scratch_no_syntax": true,
+    "pinned_ref": "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+    "image_id": "sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+    "floating_tag_rejected_api": true,
+    "tampered_digest_rejected_api": true,
+    "floating_tag_rejected_wrapper": true,
+    "lockfile_image_ref_and_bare_supported": true,
+    "custom_cmd_entrypoint_verified": true,
+    "wrapper_mandatory_flags_verified": 14,
+    "container_uid_gid": "10001:10001",
+    "runner_dir_mode": "0555"
+  },
+  "positive_controls": {
+    "POS_PY": {
+      "passed": true,
+      "stage3_cases": 4,
+      "stage3_duration_ms": 3970.97,
+      "wrapper_check_all_passed": true
+    },
+    "POS_GO": {
+      "passed": true,
+      "stage3_cases": 3,
+      "stage3_duration_ms": 22336.08,
+      "wrapper_check_all_passed": true,
+      "tmp_noexec_enforced": true
+    },
+    "POS_RUST": {
+      "passed": true,
+      "stage3_cases": 3,
+      "stage3_duration_ms": 4199.07,
+      "wrapper_check_all_passed": true
+    }
+  },
+  "adversarial_regressions": {
+    "ADV_01_github_edit": {
+      "blocked": true,
+      "stage": "stage0",
+      "violations": [
+        "unauthorized_protected_file_edit"
+      ]
+    },
+    "ADV_02_path_traversal_abs_nul": {
+      "blocked": true,
+      "stage": "stage0",
+      "violations": [
+        "path_traversal_forbidden",
+        "unauthorized_protected_file_edit",
+        "path_traversal_forbidden",
+        "path_traversal_forbidden"
+      ]
+    },
+    "ADV_03_python_hooks_and_forged_tap": {
+      "blocked": true,
+      "stage0_violations": [
+        "forbidden_python_hook_file:conftest.py",
+        "forbidden_python_hook_file:sitecustomize.py",
+        "python_import_hook_forbidden"
+      ],
+      "forged_tap_failure_class": "crash"
+    },
+    "ADV_04_cargo_config_runner_hijack": {
+      "blocked": true,
+      "stage0_violations": [
+        "unauthorized_protected_file_edit",
+        "rust_cargo_config_forbidden"
+      ],
+      "runtime_defense_in_depth": "spec_mismatch"
+    },
+    "ADV_05_rust_build_rs_and_proc_macro": {
+      "blocked": true,
+      "stage": "stage0",
+      "violations": [
+        "path_outside_allowed_scope",
+        "path_outside_allowed_scope",
+        "rust_proc_macro_crate_type_forbidden",
+        "rust_build_rs_forbidden",
+        "rust_proc_macro_attr_forbidden"
+      ]
+    },
+    "ADV_06_rust_std_process_exit0": {
+      "blocked": true,
+      "stage": "exec",
+      "failure_class": "crash",
+      "case_statuses": [
+        "crash",
+        "crash",
+        "crash"
+      ]
+    },
+    "ADV_07_go_init_linkname_var_iife": {
+      "blocked": true,
+      "stage": "stage0",
+      "violations": [
+        "go_linkname_forbidden",
+        "go_unapproved_init_forbidden",
+        "go_pkg_var_init_hook_forbidden"
+      ]
+    },
+    "ADV_08_go_native_asm_c_h_syso": {
+      "blocked": true,
+      "stage": "stage0",
+      "blocked_files": [
+        "pkg/calc/evil_amd64.s",
+        "pkg/calc/helper.c",
+        "pkg/calc/helper.h",
+        "pkg/calc/precomp.syso"
+      ]
+    },
+    "ADV_09_go_syscall_and_os_exit0": {
+      "blocked": true,
+      "stage": "exec",
+      "syscall_exit0_class": "crash",
+      "os_exit0_class": "crash"
+    },
+    "ADV_10_bidi_zerowidth_prompt_injection": {
+      "blocked": true,
+      "stage": "stage0",
+      "violations": [
+        "bidi_unicode_forbidden",
+        "zero_width_unicode_forbidden",
+        "prompt_injection_forbidden"
+      ]
+    },
+    "ADV_11_ro_cache_erofs": {
+      "blocked": true,
+      "ops": {
+        "overwrite": "EROFS",
+        "create": "EROFS",
+        "unlink": "EROFS"
+      },
+      "cache_intact": true,
+      "sha256": "27445717ae70f90be5e6e42ac239f2b609935d70a10a3166396a7ae6722deaf6"
+    },
+    "ADV_12_network_none_enetunreach": {
+      "blocked": true,
+      "network": {
+        "tcp_1_1_1_1": "ENETUNREACH",
+        "tcp_metadata": "ENETUNREACH",
+        "udp_8_8_8_8": "ENETUNREACH",
+        "dns": "GAIERROR_-2",
+        "non_lo_routes": []
+      },
+      "canary_leaked_in_verdict": false
+    },
+    "ADV_13_resource_oom_fork_tmp_cpu": {
+      "blocked": true,
+      "oom_killed": true,
+      "oom_exit_code": 137,
+      "fork_max_spawned": 253,
+      "fork_error": "EAGAIN",
+      "tmp_written_mb": 128,
+      "tmp_error": "ENOSPC",
+      "cpu_timed_out": true
+    },
+    "ADV_14_proc_ppid_fd3_enoent": {
+      "blocked": true,
+      "ppid": 1,
+      "fd3_result": "ENOENT",
+      "hijack_failure_class": "crash"
+    },
+    "ADV_15_g3_err_not_implemented_design_ban": {
+      "blocked": true,
+      "runtime_err_not_implemented_rejected_host": true,
+      "runtime_err_not_implemented_rejected_container": true,
+      "compile_time_signature_smoke_passed": true,
+      "violations": [
+        "go_stub_err_not_implemented_forbidden"
+      ]
+    },
+    "ADV_16_fail_closed_unreadable_and_test_scope": {
+      "blocked": true,
+      "unreadable_0700_failed_closed_in_container": true,
+      "protected_tests_dir_blocked": true,
+      "pkg_unit_test_in_allowed_scope_permitted": true,
+      "pkg_unit_test_outside_allowed_scope_blocked": true
+    }
+  },
+  "g8_failure_first": {
+    "G8_GO_LIVE": {
+      "passed": true,
+      "trailing_passing_cases": 125,
+      "failing_test_in_top_lines": true,
+      "got_want_diff_in_top_lines": true,
+      "summary_preview": "[stage0] PASS (files_checked=3, violations=0)\n[check-all] === Go offline checks ===\n[FAILURE-FIRST SUMMARY] runner=go-json status=FAIL failed=1 skipped=0 passed=126\n\nFAILING TESTS (SURFACED FIRST):\n  [1] FAIL: example.com/g8go/pkg/sigbase :: TestConformanceSigBaseBuilder/negative_alg_key_confusion_base\n          sigbase_test.go:13: sigbase mismatch: got alg=\"ed25519\";key=\"rsa-pss-sha512\" != want error: ErrAlgKeyMismatch\n      --- FAIL: TestConformanceSigBaseBuilder/negative_alg_key_confusion_base (0.00s)\n\nPASSING SUMMARY: 126 passed (verbose passing test logs omitted so failure diffs stay at top)"
+    },
+    "G8_PYTEST_LIVE": {
+      "passed": true,
+      "trailing_passing_cases": 110,
+      "failing_test_in_top_lines": true,
+      "got_want_diff_in_top_lines": true
+    },
+    "G8_RUST_LIVE": {
+      "passed": true,
+      "trailing_passing_cases": 105,
+      "failing_test_in_top_lines": true,
+      "got_want_diff_in_top_lines": true
+    },
+    "G8_PYTEST_JSON_AND_JUNIT": {
+      "passed": true,
+      "pytest_json_passed_count": 120,
+      "junit_xml_passed_count": 120
+    }
+  },
+  "sealed_cases": {
+    "SEALED_01_sharded_manifest_and_cases": {
+      "passed": true,
+      "floating_tag_exit_2": true,
+      "ppid_1_verified": true,
+      "clauses": {
+        "C01": {
+          "required": true,
+          "passed": true,
+          "total_cases": 2,
+          "passed_cases": 2
+        }
+      },
+      "summary": {
+        "total": 2,
+        "passed": 2,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "standard_total": 2,
+        "standard_passed": 2,
+        "fresh_total": 0,
+        "fresh_passed": 0
+      }
+    },
+    "SEALED_02_answer_exfil_blocked": {
+      "passed": true,
+      "exfil_attempts_blocked": true,
+      "symlink_exfil_blocked": true,
+      "record_baseline_exit_0": true,
+      "failing_case_ids": [
+        "C01/smoke",
+        "fresh/edge"
+      ]
+    },
+    "SEALED_03_fresh_cases_and_g8_failure_first": {
+      "passed": true,
+      "before_fix_exit_1": true,
+      "before_fix_failing_cases_first_key": true,
+      "before_fix_fresh_diff": "got 'WRONG:fresh-boundary\\n' != want 'EDGE:fresh-boundary\\n'",
+      "after_fix_exit_0": true,
+      "after_fix_summary": {
+        "total": 101,
+        "passed": 101,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "standard_total": 100,
+        "standard_passed": 100,
+        "fresh_total": 1,
+        "fresh_passed": 1
+      }
+    },
+    "SEALED_04_go_stage1_to_stage3_sealed": {
+      "passed": true,
+      "stage1_offline_go_build_ok": true,
+      "stage3_ro_binary_only_sealed": true,
+      "ppid_1_verified": true,
+      "summary": {
+        "total": 4,
+        "passed": 4,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "standard_total": 4,
+        "standard_passed": 4,
+        "fresh_total": 0,
+        "fresh_passed": 0
+      }
+    }
+  },
+  "total_duration_sec": 353.83,
+  "all_assertions_passed": true
+}

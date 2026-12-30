@@ -1,0 +1,22 @@
+{
+  "repository": "contribute-sh/check-runner",
+  "tag": "simplified",
+  "reference": "contribute-sh/check-runner:simplified",
+  "image_id": "sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+  "pinned_ref": "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+  "canonical_pinned_ref": "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79",
+  "repo_digests": [
+    "contribute-sh/check-runner@sha256:6bf5412878b5e10348a6ec67c3a26c2c954abb9585f9108edce6afa6bbb8bf79"
+  ],
+  "size_bytes": 1772412239,
+  "created_at": "2026-12-29T15:27:24Z",
+  "source_date_epoch": 1798558044,
+  "default_user": "10001:10001",
+  "offline_from_scratch": true,
+  "toolchains": {
+    "python": "Python 3.12.3",
+    "go": "go version go1.24.3 linux/amd64",
+    "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "shell": "dash (/bin/sh)"
+  }
+}

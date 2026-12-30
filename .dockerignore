@@ -1,0 +1,5 @@
+# Restrict Docker build context strictly to Dockerfile and staged offline rootfs
+*
+!Dockerfile
+!.rootfs_stage
+!.rootfs_stage/**

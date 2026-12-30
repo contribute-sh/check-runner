@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.rootfs_stage/
+*.tmp
+.pytest_cache/
+runner/go_ast_check
