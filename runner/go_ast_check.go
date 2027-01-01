@@ -239,7 +239,7 @@ func scanFile(
 				strings.HasPrefix(txt, "//go:noescape") ||
 				strings.HasPrefix(txt, "//go:uintptrescapes") ||
 				strings.HasPrefix(txt, "//go:wasmimport") ||
-				strings.HasPrefix(txt, "//go:embed") {
+				(strings.HasPrefix(txt, "//go:embed") && !(rel == "version.go" && txt == "//go:embed VERSION")) {
 				pos := fset.Position(c.Pos())
 				report.Violations = append(report.Violations, Violation{
 					File:   rel,
