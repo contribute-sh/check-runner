@@ -75,25 +75,19 @@ jobs:
           sudo tar -C /usr/local -xzf /tmp/go.tgz
           rm -f /tmp/go.tgz
 
-          # Install pinned Rust toolchain via rustup (fallback to stable if exact tag unavailable)
-          if rustup toolchain install "${RUST_VERSION}" --profile minimal --no-self-update; then
-            rustup default "${RUST_VERSION}"
-          else
-            rustup toolchain install stable --profile minimal --no-self-update
-            rustup default stable
-          fi
+          # Install pinned Rust toolchain via rustup (fail closed — never silently fall back to floating stable)
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --no-self-update
+          rustup default "${RUST_VERSION}"
           rustc --version
           rustc --print sysroot
 
-          # Install pure-Python pytest cleanly into /tmp/pytest_site for deterministic staging
+          # Install exact pinned pure-Python pytest cleanly into /tmp/pytest_site (zero floating fallback)
           rm -rf /tmp/pytest_site
           if ! /usr/bin/python3.12 -m pip --version >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq python3-pip
           fi
-          if ! /usr/bin/python3.12 -m pip install --break-system-packages --target /tmp/pytest_site "pytest==${PYTEST_VERSION}"; then
-            /usr/bin/python3.12 -m pip install --break-system-packages --target /tmp/pytest_site "pytest>=8,<10"
-          fi
+          /usr/bin/python3.12 -m pip install --break-system-packages --only-binary=:all: --target /tmp/pytest_site "pytest==${PYTEST_VERSION}"
           test -d /tmp/pytest_site/pytest
 
       - name: Build reproducible FROM scratch OCI image (no external # syntax=)

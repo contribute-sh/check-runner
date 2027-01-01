@@ -39,28 +39,127 @@ var forbiddenNativeExts = map[string]bool{
 	".syso": true,
 }
 
-func exprContainsCallOrFuncLit(expr ast.Expr) (bool, string) {
+var safeBuiltinCalls = map[string]bool{
+	"make":       true,
+	"new":        true,
+	"len":        true,
+	"cap":        true,
+	"complex":    true,
+	"real":       true,
+	"imag":       true,
+	"min":        true,
+	"max":        true,
+	"append":     true,
+	"string":     true,
+	"byte":       true,
+	"rune":       true,
+	"bool":       true,
+	"int":        true,
+	"int8":       true,
+	"int16":      true,
+	"int32":      true,
+	"int64":      true,
+	"uint":       true,
+	"uint8":      true,
+	"uint16":     true,
+	"uint32":     true,
+	"uint64":     true,
+	"uintptr":    true,
+	"float32":    true,
+	"float64":    true,
+	"complex64":  true,
+	"complex128": true,
+	"any":        true,
+}
+
+// safePureConstructors lists strictly side-effect-free stdlib constructors permitted in
+// package-level `var` initializers, keyed by canonical Go import path (never local alias).
+var safePureConstructors = map[string]map[string]bool{
+	"errors":   {"New": true},
+	"fmt":      {"Errorf": true},
+	"regexp":   {"MustCompile": true, "MustCompilePOSIX": true},
+	"strings":  {"NewReplacer": true, "NewReader": true},
+	"bytes":    {"NewReader": true, "NewBuffer": true, "NewBufferString": true},
+	"math/big": {"NewInt": true, "NewFloat": true, "NewRat": true},
+	"time":     {"Date": true, "FixedZone": true, "ParseDuration": true},
+	"net/http": {"StatusText": true},
+}
+
+func importPathByLocalName(f *ast.File) map[string]string {
+	m := make(map[string]string, len(f.Imports))
+	for _, imp := range f.Imports {
+		if imp.Path == nil {
+			continue
+		}
+		rawPath := strings.Trim(imp.Path.Value, `"`)
+		if rawPath == "" {
+			continue
+		}
+		local := ""
+		if imp.Name != nil {
+			local = imp.Name.Name
+		} else {
+			parts := strings.Split(rawPath, "/")
+			local = parts[len(parts)-1]
+		}
+		if local != "" && local != "_" && local != "." {
+			m[local] = rawPath
+		}
+	}
+	return m
+}
+
+func isAllowedPkgVarCall(call *ast.CallExpr, imports map[string]string) (bool, string) {
+	switch fn := call.Fun.(type) {
+	case *ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.StructType, *ast.InterfaceType:
+		// Type conversion such as `[]byte("hello")`.
+		return true, ""
+	case *ast.ParenExpr:
+		// Parenthesized type conversion such as `(*T)(nil)`.
+		if _, isStar := fn.X.(*ast.StarExpr); isStar {
+			return true, ""
+		}
+		return false, "package-level var invokes parenthesized expression (init-equivalent side effect)"
+	case *ast.FuncLit:
+		return false, "package-level var invokes anonymous function literal (init-equivalent side effect)"
+	case *ast.Ident:
+		if safeBuiltinCalls[fn.Name] {
+			return true, ""
+		}
+		return false, fmt.Sprintf("package-level var invokes named function %q during init (disallowed by H-1)", fn.Name)
+	case *ast.SelectorExpr:
+		if id, ok := fn.X.(*ast.Ident); ok {
+			if impPath, imported := imports[id.Name]; imported {
+				if allowedFns, okPkg := safePureConstructors[impPath]; okPkg && allowedFns[fn.Sel.Name] {
+					return true, ""
+				}
+				return false, fmt.Sprintf("package-level var invokes %s.%s (import %q) during init", id.Name, fn.Sel.Name, impPath)
+			}
+			return false, fmt.Sprintf("package-level var invokes %s.%s during init", id.Name, fn.Sel.Name)
+		}
+		return false, "package-level var invokes selector call during init"
+	default:
+		return false, "package-level var invokes function expression during init"
+	}
+}
+
+func exprContainsCallOrFuncLit(expr ast.Expr, imports map[string]string) (bool, string) {
 	found := false
 	reason := ""
 	ast.Inspect(expr, func(n ast.Node) bool {
 		if found || n == nil {
 			return false
 		}
+		// Do not descend into non-invoked function literal bodies (e.g., `var fn = func() { ... }`),
+		// because those are definitions, not init-time invocations.
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
 		if call, ok := n.(*ast.CallExpr); ok {
-			if _, isLit := call.Fun.(*ast.FuncLit); isLit {
+			if okCall, denyReason := isAllowedPkgVarCall(call, imports); !okCall {
 				found = true
-				reason = "package-level var invokes anonymous function literal (init-equivalent side effect)"
+				reason = denyReason
 				return false
-			}
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-				if id, ok := sel.X.(*ast.Ident); ok {
-					target := id.Name + "." + sel.Sel.Name
-					if sel.Sel.Name == "Exit" || id.Name == "syscall" || id.Name == "os" {
-						found = true
-						reason = fmt.Sprintf("package-level var invokes %s during init", target)
-						return false
-					}
-				}
 			}
 		}
 		return true
@@ -122,7 +221,9 @@ func scanFile(
 		return
 	}
 
-	// 1. Check compiler directives in all comments (//go:linkname, //go:cgo_*, //go:noescape, etc.)
+	imports := importPathByLocalName(f)
+
+	// 1. Check compiler directives in all comments (//go:linkname, //go:cgo_*, //go:noescape, //go:embed, //go:wasmimport, etc.)
 	for _, cg := range f.Comments {
 		for _, c := range cg.List {
 			txt := strings.TrimSpace(c.Text)
@@ -136,7 +237,9 @@ func scanFile(
 				})
 			} else if strings.HasPrefix(txt, "//go:cgo_") ||
 				strings.HasPrefix(txt, "//go:noescape") ||
-				strings.HasPrefix(txt, "//go:uintptrescapes") {
+				strings.HasPrefix(txt, "//go:uintptrescapes") ||
+				strings.HasPrefix(txt, "//go:wasmimport") ||
+				strings.HasPrefix(txt, "//go:embed") {
 				pos := fset.Position(c.Pos())
 				report.Violations = append(report.Violations, Violation{
 					File:   rel,
@@ -161,7 +264,7 @@ func scanFile(
 		}
 	}
 
-	// 3. Check for unapproved func init() AND package-level var init-equivalent side effects (IIFEs, os/syscall calls)
+	// 3. Check for unapproved func init() AND package-level var init-equivalent side effects
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
@@ -186,7 +289,7 @@ func scanFile(
 					continue
 				}
 				for _, val := range vs.Values {
-					if bad, reason := exprContainsCallOrFuncLit(val); bad {
+					if bad, reason := exprContainsCallOrFuncLit(val, imports); bad {
 						pos := fset.Position(val.Pos())
 						report.Violations = append(report.Violations, Violation{
 							File:   rel,
@@ -289,7 +392,7 @@ func main() {
 			}
 			if d.IsDir() {
 				name := d.Name()
-				if name == ".git" || name == "vendor" || name == "target" || name == "node_modules" || name == "__pycache__" {
+				if name == ".git" || name == "target" || name == "node_modules" || name == "__pycache__" {
 					return filepath.SkipDir
 				}
 				return nil

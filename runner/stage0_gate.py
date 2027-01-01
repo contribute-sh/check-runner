@@ -474,14 +474,36 @@ def run_stage0_gate(
             )
         )
 
-    for dirpath, dirnames, filenames in os.walk(workspace_dir, topdown=True, onerror=_on_walk_error):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+    for dirpath, dirnames, filenames in os.walk(workspace_dir, topdown=True, onerror=_on_walk_error, followlinks=False):
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in skip_dirs:
+                continue
+            dp = Path(dirpath) / d
+            if dp.is_symlink():
+                rel_sym = dp.relative_to(workspace_dir).as_posix()
+                violations.append(
+                    Violation(
+                        file=rel_sym,
+                        rule="workspace_symlink_forbidden",
+                        detail=f"Symlinked directory forbidden in PR workspace (H-2 fail-closed): {rel_sym}",
+                    )
+                )
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             p = Path(dirpath) / fname
             if p.is_symlink():
-                # Skip dangling symlinks? Fail closed if unreadable regular file target
-                if not p.exists():
-                    continue
+                rel_sym = p.relative_to(workspace_dir).as_posix()
+                violations.append(
+                    Violation(
+                        file=rel_sym,
+                        rule="workspace_symlink_forbidden",
+                        detail=f"Symlinked file forbidden in PR workspace (H-2 fail-closed): {rel_sym}",
+                    )
+                )
+                continue
             if not p.is_file():
                 continue
             if not os.access(p, os.R_OK):
