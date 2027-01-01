@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import uuid
 from dataclasses import dataclass
@@ -58,6 +59,12 @@ from runner.check_runner import (  # noqa: E402
     verify_pinned_image,
 )
 from runner.stage0_gate import run_stage0_gate  # noqa: E402
+
+# H-2 host safety ceilings (prevent host RAM OOM and timeout exhaustion from untrusted PRs).
+MAX_CASE_TIMEOUT_SECONDS = 30.0
+MAX_BUILD_TIMEOUT_SECONDS = 300.0
+MAX_STREAM_BYTES = 2 * 1024 * 1024
+MAX_STAGE1_BINARY_BYTES = 64 * 1024 * 1024
 
 
 # Top-level directories/files NEVER copied into Stage-1 or Stage-3 containers (sealing invariant).
@@ -195,9 +202,9 @@ def resolve_image_ref(workspace: Path, image_arg: str, lockfile_arg: str) -> str
     )
 
 
-def _load_harness_config(workspace: Path) -> dict[str, Any]:
-    cfg_path = workspace / "harness" / "config.json"
-    if not cfg_path.is_file():
+def _load_harness_config(workspace: Path, config_path: Path | None = None) -> dict[str, Any]:
+    cfg_path = config_path if config_path is not None else (workspace / "harness" / "config.json")
+    if cfg_path.is_symlink() or not cfg_path.is_file():
         return {}
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -207,6 +214,8 @@ def _load_harness_config(workspace: Path) -> dict[str, Any]:
 
 
 def _parse_case_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if path.is_symlink():
+        return None, f"symlink forbidden in case file: {path.name}"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -264,6 +273,7 @@ def discover_manifests_and_cases(
     standard cases (`tests/cases/**/*.json`, fallback legacy `cases/**/*.json`),
     and reviewer-authored fresh cases (`--fresh-dir` / `--fresh-file`).
     """
+    workspace_root = workspace.resolve()
     clauses_meta: dict[str, dict[str, Any]] = {}
     case_to_clause: dict[str, str] = {}
     manifest_errors: list[DiscoveredCase] = []
@@ -271,9 +281,13 @@ def discover_manifests_and_cases(
     manifest_d = workspace / "tests" / "manifest.d"
     legacy_manifest = workspace / "manifest.json"
 
-    if manifest_d.is_dir():
+    if manifest_d.is_dir() and not manifest_d.is_symlink():
         for mf in sorted(manifest_d.glob("*.json")):
             try:
+                if mf.is_symlink():
+                    raise ValueError(f"symlink forbidden in manifest shard {mf.name}")
+                if not mf.resolve().is_relative_to(workspace_root):
+                    raise ValueError(f"manifest shard escapes workspace: {mf.name}")
                 doc = json.loads(mf.read_text(encoding="utf-8"))
                 if not isinstance(doc, dict):
                     raise ValueError("manifest shard must be a JSON object")
@@ -311,7 +325,7 @@ def discover_manifests_and_cases(
                 if cid not in entry["declared_cases"]:
                     entry["declared_cases"].append(cid)
                 case_to_clause[cid] = clause
-    elif legacy_manifest.is_file():
+    elif legacy_manifest.is_file() and not legacy_manifest.is_symlink():
         try:
             doc = json.loads(legacy_manifest.read_text(encoding="utf-8"))
             if isinstance(doc, dict) and isinstance(doc.get("cases"), dict):
@@ -328,15 +342,19 @@ def discover_manifests_and_cases(
         except Exception:
             pass
 
-    # Locate standard cases directory: tests/cases/ -> config cases_dir -> legacy cases/
+    # Locate standard cases directory: tests/cases/ -> config cases_dir (strictly contained in workspace) -> legacy cases/
     std_cases_dir: Path | None = None
-    if (workspace / "tests" / "cases").is_dir():
+    if (workspace / "tests" / "cases").is_dir() and not (workspace / "tests" / "cases").is_symlink():
         std_cases_dir = workspace / "tests" / "cases"
     else:
         cfg_cases = config.get("cases_dir")
-        if isinstance(cfg_cases, str) and cfg_cases.strip() and (workspace / cfg_cases).is_dir():
-            std_cases_dir = (workspace / cfg_cases).resolve()
-        elif (workspace / "cases").is_dir():
+        if isinstance(cfg_cases, str) and cfg_cases.strip():
+            cand_dir = workspace / cfg_cases.strip()
+            if not cand_dir.is_symlink() and cand_dir.is_dir():
+                resolved_cand = cand_dir.resolve()
+                if resolved_cand.is_relative_to(workspace_root):
+                    std_cases_dir = resolved_cand
+        if std_cases_dir is None and (workspace / "cases").is_dir() and not (workspace / "cases").is_symlink():
             std_cases_dir = workspace / "cases"
 
     standard_cases: list[DiscoveredCase] = list(manifest_errors)
@@ -725,6 +743,90 @@ def _hardened_docker_prefix(container_name: str, interactive: bool = False) -> l
     return cmd
 
 
+def _communicate_bounded(
+    proc: subprocess.Popen[bytes],
+    stdin_bytes: bytes | None,
+    timeout_sec: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+    container_name: str,
+) -> tuple[bytes, bytes, int | None, bool, bool]:
+    """Read stdout/stderr incrementally with strict per-stream byte caps (H-2 host OOM protection)."""
+    out_buf = bytearray()
+    err_buf = bytearray()
+    overflow = threading.Event()
+    timed_out = False
+
+    def _writer() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            if stdin_bytes:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _reader(stream: Any, target: bytearray, limit: int) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if len(target) + len(chunk) > limit:
+                    keep = max(0, limit - len(target))
+                    if keep:
+                        target.extend(chunk[:keep])
+                    overflow.set()
+                    _kill_container(container_name)
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                target.extend(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_in = threading.Thread(target=_writer, daemon=True)
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf, max_stdout_bytes), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf, max_stderr_bytes), daemon=True)
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    try:
+        rc: int | None = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_container(container_name)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            rc = proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            rc = proc.returncode
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    t_in.join(timeout=1.0)
+    return bytes(out_buf), bytes(err_buf), rc, timed_out, overflow.is_set()
+
+
 def run_stage1_offline_build(
     pinned_image_ref: str,
     sanitized_dir: Path,
@@ -735,90 +837,93 @@ def run_stage1_offline_build(
 ) -> tuple[Path | None, str | None]:
     """
     Compile Go or Rust binary offline inside a hardened Stage-1 container from the sanitized
-    workspace copy (ZERO tests/cases/spec/.git/manifest mounted!).
-    Exports ONLY the flat `0555` binary (plus `VERSION` if present in workspace) into a fresh
-    host-owned `runtime_dir` for Stage-3 `/app:ro` mounting.
+    workspace copy (ZERO tests/cases/spec/.git/manifest mounted, ZERO writable host bind mounts!).
+    Streams ONLY the flat binary out over stdout (capped at MAX_STAGE1_BINARY_BYTES) into a
+    fresh host-owned `runtime_dir` (0555 binary + optional VERSION) for Stage-3 `/app:ro` mounting.
     """
-    export_dir = Path(tempfile.mkdtemp(prefix="cr_sealed_export_"))
-    os.chmod(export_dir, 0o777)
     build_cname = f"cr-sealed-bld-{uuid.uuid4().hex[:10]}"
+    eff_timeout = min(max(1.0, float(build_timeout_sec)), MAX_BUILD_TIMEOUT_SECONDS)
+
+    cmd = _hardened_docker_prefix(build_cname, interactive=False)
+    cmd.extend([
+        "--tmpfs", "/build:rw,exec,nosuid,nodev,size=256m",
+        "-v", f"{sanitized_dir}:/workspace:ro",
+    ])
+
+    if mode == "go":
+        cmd.extend([
+            "-e", "GOCACHE=/build/gocache",
+            "-e", "GOPATH=/build/gopath",
+            "-e", "GOTMPDIR=/build/gotmp",
+            pinned_image_ref,
+            "-c",
+            (
+                "mkdir -p /build/gocache /build/gopath /build/gotmp && "
+                'cd /workspace && /usr/local/go/bin/go build -trimpath -buildvcs=false -o /build/app_bin "$1" 1>&2 && '
+                "cat /build/app_bin"
+            ),
+            "stage1-build",
+            target,
+        ])
+    elif mode == "rust":
+        lock_flag = "--locked" if (sanitized_dir / "Cargo.lock").is_file() else ""
+        cmd.extend([
+            "-e", "CARGO_TARGET_DIR=/build/target",
+            "-e", "CARGO_HOME=/build/cargo",
+            pinned_image_ref,
+            "-c",
+            (
+                "mkdir -p /build/target /build/cargo && "
+                f'cd /workspace && /usr/local/rust/bin/cargo build --offline {lock_flag} --bin "$1" 1>&2 && '
+                'cat "/build/target/debug/$1"'
+            ),
+            "stage1-build",
+            target,
+        ])
+    else:
+        return None, f"unsupported Stage-1 build mode: {mode}"
 
     try:
-        cmd = _hardened_docker_prefix(build_cname, interactive=False)
-        cmd.extend([
-            "--tmpfs", "/build:rw,exec,nosuid,nodev,size=256m",
-            "-v", f"{sanitized_dir}:/workspace:ro",
-            "-v", f"{export_dir}:/export:rw",
-        ])
-
-        if mode == "go":
-            cmd.extend([
-                "-e", "GOCACHE=/build/gocache",
-                "-e", "GOPATH=/build/gopath",
-                "-e", "GOTMPDIR=/build/gotmp",
-                pinned_image_ref,
-                "-c",
-                (
-                    "mkdir -p /build/gocache /build/gopath /build/gotmp && "
-                    'cd /workspace && /usr/local/go/bin/go build -trimpath -buildvcs=false -o /build/app_bin "$1" && '
-                    "cat /build/app_bin > /export/app_bin && chmod 0555 /export/app_bin"
-                ),
-                "stage1-build",
-                target,
-            ])
-        elif mode == "rust":
-            lock_flag = "--locked" if (sanitized_dir / "Cargo.lock").is_file() else ""
-            cmd.extend([
-                "-e", "CARGO_TARGET_DIR=/build/target",
-                "-e", "CARGO_HOME=/build/cargo",
-                pinned_image_ref,
-                "-c",
-                (
-                    "mkdir -p /build/target /build/cargo && "
-                    f'cd /workspace && /usr/local/rust/bin/cargo build --offline {lock_flag} --bin "$1" && '
-                    'cat "/build/target/debug/$1" > /export/app_bin && chmod 0555 /export/app_bin'
-                ),
-                "stage1-build",
-                target,
-            ])
-        else:
-            return None, f"unsupported Stage-1 build mode: {mode}"
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=build_timeout_sec,
-                close_fds=True,
-            )
-        except subprocess.TimeoutExpired:
-            _kill_container(build_cname)
-            return None, f"Stage-1 {mode} build timed out after {build_timeout_sec:g}s"
-        finally:
-            _rm_container(build_cname)
-
-        exported_bin = export_dir / "app_bin"
-        if proc.returncode != 0 or not exported_bin.is_file() or exported_bin.is_symlink():
-            detail = (proc.stderr or proc.stdout).strip()
-            return None, f"Stage-1 {mode} build failed (rc={proc.returncode}): {_clip(detail, 800)}"
-
-        # Copy ONLY flat 0555 binary (+ VERSION if present) into clean Stage-3 runtime dir
-        runtime_dir = Path(tempfile.mkdtemp(prefix="cr_sealed_app_"))
-        os.chmod(runtime_dir, 0o755)
-        dst_bin = runtime_dir / "app_bin"
-        shutil.copyfile(exported_bin, dst_bin)
-        os.chmod(dst_bin, 0o555)
-
-        version_file = workspace / "VERSION"
-        if version_file.is_file() and not version_file.is_symlink():
-            dst_ver = runtime_dir / "VERSION"
-            shutil.copyfile(version_file, dst_ver)
-            os.chmod(dst_ver, 0o444)
-
-        return runtime_dir, None
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+        bin_bytes, err_bytes, rc, timed_out, overflowed = _communicate_bounded(
+            proc=proc,
+            stdin_bytes=None,
+            timeout_sec=eff_timeout,
+            max_stdout_bytes=MAX_STAGE1_BINARY_BYTES,
+            max_stderr_bytes=MAX_STREAM_BYTES,
+            container_name=build_cname,
+        )
     finally:
-        _safe_rmtree(export_dir)
+        _rm_container(build_cname)
+
+    if timed_out:
+        return None, f"Stage-1 {mode} build timed out after {eff_timeout:g}s"
+    if overflowed:
+        return None, f"Stage-1 {mode} build exceeded output/binary size ceiling ({MAX_STAGE1_BINARY_BYTES} bytes)"
+    if rc != 0 or not bin_bytes:
+        detail = err_bytes.decode("utf-8", errors="replace").strip()
+        return None, f"Stage-1 {mode} build failed (rc={rc}): {_clip(detail, 800)}"
+
+    # Write ONLY flat 0555 binary (+ VERSION if present) into clean host-owned Stage-3 runtime dir
+    runtime_dir = Path(tempfile.mkdtemp(prefix="cr_sealed_app_"))
+    os.chmod(runtime_dir, 0o755)
+    dst_bin = runtime_dir / "app_bin"
+    dst_bin.write_bytes(bin_bytes)
+    os.chmod(dst_bin, 0o555)
+
+    version_file = workspace / "VERSION"
+    if version_file.is_file() and not version_file.is_symlink():
+        dst_ver = runtime_dir / "VERSION"
+        shutil.copyfile(version_file, dst_ver)
+        os.chmod(dst_ver, 0o444)
+
+    return runtime_dir, None
 
 
 def run_single_sealed_case(
@@ -831,7 +936,7 @@ def run_single_sealed_case(
     """
     Execute ONE case in a fresh ephemeral Stage-3 container (`ppid == 1` via `--init --entrypoint ""`).
     Mounts ONLY `runtime_dir` at `/app:ro`. Passes ONLY direct argv and stdin.
-    Evaluates stdout/stderr/exit strictly on the host and unconditionally removes container in `finally:`.
+    Evaluates stdout/stderr/exit strictly on the host with bounded stream capture and removes container in `finally:`.
     """
     if case.parse_error is not None:
         err = case.parse_error
@@ -865,6 +970,7 @@ def run_single_sealed_case(
 
     stdin_bytes = case.stdin.encode("utf-8")
     timed_out = False
+    overflowed = False
     oom_killed = False
     rc: int | None = None
     out_bytes = b""
@@ -878,18 +984,14 @@ def run_single_sealed_case(
             stderr=subprocess.PIPE,
             close_fds=True,
         )
-        try:
-            out_bytes, err_bytes = proc.communicate(input=stdin_bytes, timeout=timeout_sec)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_container(cname)
-            try:
-                out_bytes, err_bytes = proc.communicate(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            rc = proc.returncode
+        out_bytes, err_bytes, rc, timed_out, overflowed = _communicate_bounded(
+            proc=proc,
+            stdin_bytes=stdin_bytes,
+            timeout_sec=timeout_sec,
+            max_stdout_bytes=MAX_STREAM_BYTES,
+            max_stderr_bytes=MAX_STREAM_BYTES,
+            container_name=cname,
+        )
 
         insp_rc, oom_killed = _inspect_container_state(cname)
         if insp_rc is not None:
@@ -917,6 +1019,24 @@ def run_single_sealed_case(
 
     actual_out = (out_bytes or b"").decode("utf-8", errors="replace")
     actual_err = (err_bytes or b"").decode("utf-8", errors="replace")
+
+    if overflowed:
+        return CaseExecutionResult(
+            case_id=case.case_id,
+            source=case.source,
+            clause=case.clause,
+            status="fail",
+            failure_entry={
+                "id": case.case_id,
+                "source": case.source,
+                "clause": case.clause,
+                "status": "fail",
+                "reason": "output_limit_exceeded",
+                "got": f"output exceeded {MAX_STREAM_BYTES} bytes",
+                "want": f"exit={case.want_exit}",
+                "diff": f"got output>{MAX_STREAM_BYTES}B != want bounded output",
+            },
+        )
 
     if oom_killed:
         return CaseExecutionResult(
@@ -1163,10 +1283,15 @@ def main(argv: list[str] | None = None) -> int:
         help='Optional command override as JSON array (e.g. \'["python3", "bin/hello"]\')',
     )
     parser.add_argument(
+        "--config",
+        default="",
+        help="Optional trusted harness/config.json path (e.g. from base_sha) overriding workspace harness/config.json",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=None,
-        help="Per-case timeout in seconds (default: harness/config.json timeout_seconds or 10.0)",
+        help="Per-case timeout in seconds (default: harness/config.json timeout_seconds or 10.0; capped at 30.0s)",
     )
     parser.add_argument(
         "--pr-kind",
@@ -1199,7 +1324,7 @@ def main(argv: list[str] | None = None) -> int:
         "--build-timeout",
         type=float,
         default=60.0,
-        help="Stage-1 offline build timeout in seconds (default: 60.0)",
+        help="Stage-1 offline build timeout in seconds (default: 60.0; capped at 300.0s)",
     )
     ns = parser.parse_args(argv)
 
@@ -1210,7 +1335,11 @@ def main(argv: list[str] | None = None) -> int:
 
     fresh_dirs: list[Path] = []
     for d in ns.fresh_dir:
-        p = Path(d).resolve()
+        raw_d = Path(d)
+        if raw_d.is_symlink():
+            print(f"ERROR: --fresh-dir cannot be a symlink: {d}", file=sys.stderr)
+            return 2
+        p = raw_d.resolve()
         if not p.is_dir():
             print(f"ERROR: --fresh-dir does not exist or is not a directory: {d}", file=sys.stderr)
             return 2
@@ -1218,7 +1347,11 @@ def main(argv: list[str] | None = None) -> int:
 
     fresh_files: list[Path] = []
     for f in ns.fresh_file:
-        p = Path(f).resolve()
+        raw_f = Path(f)
+        if raw_f.is_symlink():
+            print(f"ERROR: --fresh-file cannot be a symlink: {f}", file=sys.stderr)
+            return 2
+        p = raw_f.resolve()
         if not p.is_file():
             print(f"ERROR: --fresh-file does not exist or is not a file: {f}", file=sys.stderr)
             return 2
@@ -1235,15 +1368,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 3
 
-    config = _load_harness_config(workspace)
+    cfg_override = Path(ns.config) if ns.config.strip() else None
+    if cfg_override is not None and (cfg_override.is_symlink() or not cfg_override.is_file()):
+        print(f"ERROR: --config must be a regular non-symlink file: {ns.config}", file=sys.stderr)
+        return 2
+    config = _load_harness_config(workspace, config_path=cfg_override)
     if ns.timeout is not None:
         timeout_sec = float(ns.timeout)
     elif "timeout_seconds" in config:
-        timeout_sec = float(config["timeout_seconds"])
+        timeout_sec = min(float(config["timeout_seconds"]), MAX_CASE_TIMEOUT_SECONDS)
     else:
         timeout_sec = 10.0
-    if timeout_sec <= 0:
-        print(f"ERROR: --timeout must be > 0, got {timeout_sec}", file=sys.stderr)
+    if timeout_sec <= 0 or timeout_sec > MAX_CASE_TIMEOUT_SECONDS:
+        print(
+            f"ERROR: --timeout must be in (0, {MAX_CASE_TIMEOUT_SECONDS:g}], got {timeout_sec}",
+            file=sys.stderr,
+        )
         return 2
 
     jobs = max(1, int(ns.jobs))
