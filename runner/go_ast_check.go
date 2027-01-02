@@ -109,7 +109,55 @@ func importPathByLocalName(f *ast.File) map[string]string {
 	return m
 }
 
-func isAllowedPkgVarCall(call *ast.CallExpr, imports map[string]string) (bool, string) {
+// safeStdlibNamedTypes lists side-effect-free stdlib named types permitted in 1-arg
+// package-level `var` type conversions (e.g. `time.Duration(5)`), keyed by canonical import path.
+var safeStdlibNamedTypes = map[string]map[string]bool{
+	"time":     {"Duration": true, "Month": true, "Weekday": true},
+	"os":       {"FileMode": true},
+	"io/fs":    {"FileMode": true},
+	"net/http": {"HandlerFunc": true, "Dir": true},
+	"reflect":  {"Kind": true, "ChanDir": true},
+	"syscall":  {"Errno": true, "Signal": true},
+}
+
+var dirTypeCache = map[string]map[string]bool{}
+
+// collectPackageTypes scans all sibling .go files in `dir` for `type Name ...` declarations
+// so single-argument named type conversions (e.g. `Mode("default")`) are distinguished from function calls.
+func collectPackageTypes(dir string) map[string]bool {
+	if cached, ok := dirTypeCache[dir]; ok {
+		return cached
+	}
+	types := map[string]bool{}
+	entries, err := os.ReadDir(dir)
+	if err == nil {
+		fset := token.NewFileSet()
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, 0)
+			if err != nil {
+				continue
+			}
+			for _, decl := range f.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+						types[ts.Name.Name] = true
+					}
+				}
+			}
+		}
+	}
+	dirTypeCache[dir] = types
+	return types
+}
+
+func isAllowedPkgVarCall(call *ast.CallExpr, imports map[string]string, pkgTypes map[string]bool) (bool, string) {
 	switch fn := call.Fun.(type) {
 	case *ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.StructType, *ast.InterfaceType:
 		// Type conversion such as `[]byte("hello")`.
@@ -126,12 +174,22 @@ func isAllowedPkgVarCall(call *ast.CallExpr, imports map[string]string) (bool, s
 		if safeBuiltinCalls[fn.Name] {
 			return true, ""
 		}
+		if len(call.Args) == 1 && pkgTypes[fn.Name] {
+			// Named type conversion such as `type Mode string; var DefaultMode = Mode("default")`.
+			// Note: ast.Inspect still descends into call.Args[0], rejecting `Mode(evil())`.
+			return true, ""
+		}
 		return false, fmt.Sprintf("package-level var invokes named function %q during init (disallowed by H-1)", fn.Name)
 	case *ast.SelectorExpr:
 		if id, ok := fn.X.(*ast.Ident); ok {
 			if impPath, imported := imports[id.Name]; imported {
 				if allowedFns, okPkg := safePureConstructors[impPath]; okPkg && allowedFns[fn.Sel.Name] {
 					return true, ""
+				}
+				if len(call.Args) == 1 {
+					if allowedTypes, okPkg := safeStdlibNamedTypes[impPath]; okPkg && allowedTypes[fn.Sel.Name] {
+						return true, ""
+					}
 				}
 				return false, fmt.Sprintf("package-level var invokes %s.%s (import %q) during init", id.Name, fn.Sel.Name, impPath)
 			}
@@ -143,7 +201,7 @@ func isAllowedPkgVarCall(call *ast.CallExpr, imports map[string]string) (bool, s
 	}
 }
 
-func exprContainsCallOrFuncLit(expr ast.Expr, imports map[string]string) (bool, string) {
+func exprContainsCallOrFuncLit(expr ast.Expr, imports map[string]string, pkgTypes map[string]bool) (bool, string) {
 	found := false
 	reason := ""
 	ast.Inspect(expr, func(n ast.Node) bool {
@@ -156,7 +214,7 @@ func exprContainsCallOrFuncLit(expr ast.Expr, imports map[string]string) (bool, 
 			return false
 		}
 		if call, ok := n.(*ast.CallExpr); ok {
-			if okCall, denyReason := isAllowedPkgVarCall(call, imports); !okCall {
+			if okCall, denyReason := isAllowedPkgVarCall(call, imports, pkgTypes); !okCall {
 				found = true
 				reason = denyReason
 				return false
@@ -265,6 +323,7 @@ func scanFile(
 	}
 
 	// 3. Check for unapproved func init() AND package-level var init-equivalent side effects
+	pkgTypes := collectPackageTypes(filepath.Dir(path))
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
@@ -289,7 +348,7 @@ func scanFile(
 					continue
 				}
 				for _, val := range vs.Values {
-					if bad, reason := exprContainsCallOrFuncLit(val, imports); bad {
+					if bad, reason := exprContainsCallOrFuncLit(val, imports, pkgTypes); bad {
 						pos := fset.Position(val.Pos())
 						report.Violations = append(report.Violations, Violation{
 							File:   rel,
